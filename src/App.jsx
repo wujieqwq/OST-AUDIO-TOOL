@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { cancelJob, createJob, extractEmbeddedLyrics, getJob } from './api.js'
+import { extractEmbeddedLyrics, saveExportToServer } from './api.js'
+import { exportTrackToMp4 } from './exporter/webcodecsExporter.js'
 import { parseLyrics } from './lyrics.js'
-import { drawPreviewFrame, idleBars } from './preview.js'
+import { disposePreviewRenderer, drawPreviewFrame, idleBars } from './preview.js'
 
 const DEFAULT_CONFIG = {
   template: 'reference',
@@ -23,9 +24,6 @@ const DEFAULT_CONFIG = {
   lyricY: 0.29,
   backgroundBlur: 0,
   darkness: 0.12,
-  crf: 20,
-  preset: 'veryfast',
-  audioBitrate: '192k',
 }
 
 const RESOLUTIONS = {
@@ -42,6 +40,13 @@ const stripExt = (name) => name.replace(/\.[^/.]+$/, '')
 const isAudio = (file) => /\.(mp3|wav|flac|m4a|aac|ogg|opus)$/i.test(file.name)
 const isLrc = (file) => /\.lrc$/i.test(file.name)
 const cleanTitle = (name) => stripExt(name).replace(/^\d+[\s._-]+/, '').replace(/[_]+/g, ' ').trim() || stripExt(name)
+const safeFileStem = (title, fallback) =>
+  String(title || '')
+    .trim()
+    .replace(/[^\p{L}\p{N}._-]+/gu, '_')
+    .slice(0, 100)
+    .replace(/^[._]+|[._]+$/g, '') || fallback
+
 const formatBytes = (size) => {
   if (!size) return '0 B'
   const units = ['B', 'KB', 'MB', 'GB']
@@ -63,6 +68,18 @@ function mapFrequencyData(data, bars, sampleRate) {
     result[band] = peak / 255
   }
   return result
+}
+
+function triggerBrowserDownload(blob, filename, blobUrlsRef) {
+  const url = URL.createObjectURL(blob)
+  blobUrlsRef.current.push(url)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  return url
 }
 
 function Slider({ label, value, min, max, step, suffix = '', onChange }) {
@@ -95,6 +112,7 @@ export default function App() {
   const [selectedId, setSelectedId] = useState(null)
   const [previewImages, setPreviewImages] = useState({ cover: null, background: null })
   const [audioUrl, setAudioUrl] = useState('')
+  const [audioDuration, setAudioDuration] = useState(0)
   const [job, setJob] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -110,22 +128,42 @@ export default function App() {
   const audioInputRef = useRef(null)
   const lyricsInputRef = useRef(null)
   const lyricsFileInputRef = useRef(null)
+  const exportAbortRef = useRef(null)
+  const blobUrlsRef = useRef([])
 
   const selected = tracks.find((track) => track.id === selectedId) || tracks[0] || null
 
   const previewLyrics = useMemo(() => {
     if (!selected) return []
+    const offset = Number(selected.offset) || 0
     if (selected.lyricsMode === 'none') return []
-    if (selected.lyricsMode === 'manual') return parseLyrics(selected.manualLyrics)
-    if (selected.lyricsMode === 'embedded') return parseLyrics(selected.extractedLyrics || '')
-    // auto 模式按后端同样优先级回退：同名 LRC → 内嵌 → 手动，保证手动歌词在无 LRC/内嵌时可见
-    if (selected.lyrics && selected.lyrics.length) return selected.lyrics
-    if (selected.extractedLyrics) return parseLyrics(selected.extractedLyrics)
-    return parseLyrics(selected.manualLyrics)
-  }, [selected])
+    if (selected.lyricsMode === 'manual') return parseLyrics(selected.manualLyrics, audioDuration, offset)
+    if (selected.lyricsMode === 'embedded') return parseLyrics(selected.extractedLyrics || '', audioDuration, offset)
+    if (selected.lyricsMode === 'lrc') return parseLyrics(selected.lrcText || '', audioDuration, offset)
+    // auto 模式按同样优先级回退：同名 LRC → 内嵌 → 手动
+    if (selected.lrcText) return parseLyrics(selected.lrcText, audioDuration, offset)
+    if (selected.extractedLyrics) return parseLyrics(selected.extractedLyrics, audioDuration, offset)
+    return parseLyrics(selected.manualLyrics, audioDuration, offset)
+  }, [selected, audioDuration])
 
   const updateConfig = (key, value) => setConfig((current) => ({ ...current, [key]: value }))
   const updateTrack = (id, patch) => setTracks((current) => current.map((track) => (track.id === id ? { ...track, ...patch } : track)))
+
+  useEffect(() => {
+    if (!notice) return undefined
+    const timer = setTimeout(() => setNotice(''), 4000)
+    return () => clearTimeout(timer)
+  }, [notice])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    return () => {
+      if (canvas) disposePreviewRenderer(canvas)
+      blobUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
+      blobUrlsRef.current = []
+      exportAbortRef.current?.abort()
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -153,6 +191,7 @@ export default function App() {
   }, [cover, background])
 
   useEffect(() => {
+    setAudioDuration(0)
     if (!selected) {
       setAudioUrl('')
       return undefined
@@ -177,18 +216,23 @@ export default function App() {
           analyser.getByteFrequencyData(frequencyDataRef.current)
           values = mapFrequencyData(frequencyDataRef.current, bars, audioContextRef.current?.sampleRate || 44100)
         }
-        drawPreviewFrame({
-          canvas,
-          backgroundImage: previewImages.background,
-          coverImage: previewImages.cover,
-          config,
-          time: audioRef.current?.currentTime || 0,
-          values,
-          lyrics: previewLyrics,
-          title: selected?.title || '',
-          gameTitle,
-          duration: audioRef.current?.duration || 0,
-        })
+        try {
+          drawPreviewFrame({
+            canvas,
+            backgroundImage: previewImages.background,
+            coverImage: previewImages.cover,
+            config,
+            time: audioRef.current?.currentTime || 0,
+            values,
+            lyrics: previewLyrics,
+            title: selected?.title || '',
+            gameTitle,
+            duration: audioRef.current?.duration || 0,
+          })
+        } catch (renderError) {
+          setError(renderError.message || 'WebGL2 预览初始化失败。')
+          return
+        }
       }
       animation = requestAnimationFrame(render)
     }
@@ -196,37 +240,10 @@ export default function App() {
     return () => cancelAnimationFrame(animation)
   }, [config, previewImages, previewLyrics, selected?.title, gameTitle])
 
-  useEffect(() => {
-    if (!job || ['completed', 'failed', 'cancelled'].includes(job.status)) return undefined
-    const timer = setTimeout(async () => {
-      try {
-        setJob(await getJob(job.id))
-      } catch (requestError) {
-        if (requestError.code === 404) {
-          // 服务重启导致任务记录丢失：终止轮询并给出明确提示，避免无限刷错误
-          setJob((current) => (current ? { ...current, status: 'failed', error: requestError.message } : current))
-          setError(requestError.message)
-        } else {
-          setError(requestError.message)
-        }
-      }
-    }, 900)
-    return () => clearTimeout(timer)
-  }, [job])
-
-  async function handleCancel() {
-    if (!job) return
-    try {
-      await cancelJob(job.id)
-      setJob((current) => (current ? { ...current, message: '正在终止…' } : current))
-    } catch (requestError) {
-      // 任务可能刚好结束，刷新一次真实状态
-      try {
-        setJob(await getJob(job.id))
-      } catch (_) {
-        setError(requestError.message)
-      }
-    }
+  function handleCancel() {
+    if (!exportAbortRef.current) return
+    exportAbortRef.current.abort()
+    setJob((current) => (current ? { ...current, message: '正在终止…' } : current))
   }
 
   async function ensureAnalyser() {
@@ -260,16 +277,16 @@ export default function App() {
     const additions = await Promise.all(audioFiles.map(async (file) => {
       const base = stripExt(file.name)
       const matchedLrc = files.find((item) => isLrc(item) && stripExt(item.name) === base) || null
-      const lyrics = matchedLrc ? parseLyrics(await matchedLrc.text()) : []
+      const lrcText = matchedLrc ? await matchedLrc.text() : ''
       return {
         id: uid(),
         file,
         title: cleanTitle(file.name),
         lyricsMode: matchedLrc ? 'lrc' : 'auto',
         lyricsFile: matchedLrc,
+        lrcText,
         extractedLyrics: '',
         manualLyrics: '',
-        lyrics,
         offset: 0,
       }
     }))
@@ -310,24 +327,23 @@ export default function App() {
       setNotice('没有找到 LRC 歌词文件。')
       return
     }
+    let matchedCount = 0
     const updated = await Promise.all(tracks.map(async (track) => {
       const match = files.find((file) => stripExt(file.name) === stripExt(track.file.name))
       if (!match) return track
-      const text = await match.text()
-      return { ...track, lyricsFile: match, lyricsMode: 'lrc', lyrics: parseLyrics(text) }
+      matchedCount += 1
+      const lrcText = await match.text()
+      return { ...track, lyricsFile: match, lrcText, lyricsMode: 'lrc' }
     }))
     setTracks(updated)
-    setNotice(`已匹配 ${files.length} 个歌词文件。`)
+    setNotice(`已匹配 ${matchedCount} 个歌词文件。`)
   }
 
   async function readEmbeddedLyrics() {
     if (!selected) return
     try {
       const result = await extractEmbeddedLyrics(selected.file)
-      updateTrack(selected.id, {
-        extractedLyrics: result.lyrics || '',
-        lyrics: result.found ? parseLyrics(result.lyrics) : selected.lyrics,
-      })
+      updateTrack(selected.id, { extractedLyrics: result.lyrics || '' })
       setNotice(result.found ? '已读取内嵌歌词。' : '该音频未发现内嵌歌词。')
     } catch (requestError) {
       setError(requestError.message)
@@ -336,10 +352,48 @@ export default function App() {
 
   function changeLyricsFile(file) {
     if (!file || !selected) return
-    file.text().then((text) => {
-      updateTrack(selected.id, { lyricsFile: file, lyricsMode: 'lrc', lyrics: parseLyrics(text) })
+    file.text().then((lrcText) => {
+      updateTrack(selected.id, { lyricsFile: file, lrcText, lyricsMode: 'lrc' })
       setNotice('已载入 LRC 歌词。')
     })
+  }
+
+  async function resolveTrackLyricsText(track) {
+    const mode = (track.lyricsMode || 'auto').toLowerCase()
+    if (mode === 'none') return ''
+    if (mode === 'manual') return track.manualLyrics || ''
+    if (mode === 'lrc') {
+      if (track.lrcText) return track.lrcText
+      return track.lyricsFile ? track.lyricsFile.text() : ''
+    }
+    if (mode === 'embedded') {
+      if (track.extractedLyrics) return track.extractedLyrics
+      try {
+        const res = await extractEmbeddedLyrics(track.file)
+        if (res?.lyrics) {
+          updateTrack(track.id, { extractedLyrics: res.lyrics })
+          return res.lyrics
+        }
+      } catch {
+        // 后端未开启时忽略提词失败
+      }
+      return ''
+    }
+
+    // auto 模式：同名 LRC → 内嵌歌词 → 手动文本
+    if (track.lrcText) return track.lrcText
+    if (track.lyricsFile) return track.lyricsFile.text()
+    if (track.extractedLyrics) return track.extractedLyrics
+    try {
+      const res = await extractEmbeddedLyrics(track.file)
+      if (res?.lyrics) {
+        updateTrack(track.id, { extractedLyrics: res.lyrics })
+        return res.lyrics
+      }
+    } catch {
+      // 后端未开启时自动回退到手动歌词
+    }
+    return track.manualLyrics || ''
   }
 
   async function handleExport() {
@@ -354,35 +408,110 @@ export default function App() {
       return
     }
 
-    setBusy(true)
-    try {
-      const manifest = {
-        gameTitle,
-        config,
-        tracks: tracks.map((track, index) => ({
-          title: track.title,
-          audioKey: `audio_${index}`,
-          lyricsMode: track.lyricsMode,
-          lyricsKey: track.lyricsFile ? `lyrics_${index}` : null,
-          manualLyrics: track.manualLyrics,
-          offset: Number(track.offset) || 0,
-        })),
-      }
-      const formData = new FormData()
-      formData.append('manifest', JSON.stringify(manifest))
-      formData.append('cover', cover, cover.name)
-      if (background) formData.append('background', background, background.name)
-      tracks.forEach((track, index) => {
-        formData.append(`audio_${index}`, track.file, track.file.name)
-        if (track.lyricsFile) formData.append(`lyrics_${index}`, track.lyricsFile, track.lyricsFile.name)
-      })
+    blobUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
+    blobUrlsRef.current = []
 
-      const result = await createJob(formData)
-      setJob({ id: result.jobId, status: 'queued', progress: 0, message: '任务已提交', outputs: [] })
-      setNotice('任务已提交，正在后台渲染。')
-    } catch (requestError) {
-      setError(requestError.message)
+    const controller = new AbortController()
+    exportAbortRef.current = controller
+    const jobId = uid().slice(0, 8)
+    const total = tracks.length
+    const outputs = []
+
+    setBusy(true)
+    setJob({
+      id: jobId,
+      status: 'running',
+      progress: 0,
+      message: `准备导出 ${total} 首曲目…`,
+      outputs: [],
+    })
+
+    try {
+      for (let index = 0; index < total; index += 1) {
+        if (controller.signal.aborted) throw new DOMException('已终止导出', 'AbortError')
+        const track = tracks[index]
+        const title = track.title || stripExt(track.file.name) || `Track ${index + 1}`
+        const filename = `${String(index + 1).padStart(2, '0')}_${safeFileStem(title, `track_${index + 1}`)}.mp4`
+
+        setJob((current) => (current ? {
+          ...current,
+          progress: index / total,
+          message: `正在导出 ${index + 1}/${total}：${title}`,
+        } : current))
+
+        const rawLyricsText = await resolveTrackLyricsText(track)
+        if (controller.signal.aborted) throw new DOMException('已终止导出', 'AbortError')
+
+        const result = await exportTrackToMp4({
+          track,
+          coverFile: cover,
+          backgroundFile: background,
+          config,
+          gameTitle,
+          rawLyricsText,
+          signal: controller.signal,
+          onProgress: ({ progress, stage }) => {
+            setJob((current) => (current ? {
+              ...current,
+              progress: (index + Math.min(0.95, progress)) / total,
+              message: `正在导出 ${index + 1}/${total}：${title}${stage ? `（${stage}）` : ''}`,
+            } : current))
+          },
+        })
+
+        if (controller.signal.aborted) throw new DOMException('已终止导出', 'AbortError')
+
+        setJob((current) => (current ? {
+          ...current,
+          progress: (index + 0.97) / total,
+          message: `正在保存 ${index + 1}/${total}：${filename}`,
+        } : current))
+
+        try {
+          const saved = await saveExportToServer(result.blob, filename)
+          outputs.push({ ...saved, savedToDisk: true })
+        } catch {
+          // 后端落盘服务不可用时自动降级为浏览器直接下载
+          const url = triggerBrowserDownload(result.blob, filename, blobUrlsRef)
+          outputs.push({ name: filename, url, size: result.blob.size, savedToDisk: false })
+        }
+      }
+
+      const allSavedToDisk = outputs.every((item) => item.savedToDisk)
+      const anySavedToDisk = outputs.some((item) => item.savedToDisk)
+      setJob({
+        id: jobId,
+        status: 'completed',
+        progress: 1,
+        message: allSavedToDisk
+          ? `完成，共 ${outputs.length} 个视频，已保存到项目 exports 文件夹`
+          : anySavedToDisk
+            ? `完成，共 ${outputs.length} 个视频（部分已触发浏览器下载）`
+            : `完成，共 ${outputs.length} 个视频（已通过浏览器下载）`,
+        outputs,
+      })
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        setJob({
+          id: jobId,
+          status: 'cancelled',
+          progress: 0,
+          message: '已终止',
+          outputs,
+        })
+      } else {
+        const message = err?.message || '导出失败'
+        setJob({
+          id: jobId,
+          status: 'failed',
+          progress: 0,
+          message: '导出失败',
+          error: message,
+          outputs,
+        })
+      }
     } finally {
+      exportAbortRef.current = null
       setBusy(false)
     }
   }
@@ -395,6 +524,8 @@ export default function App() {
     return key || 'custom'
   }, [config.width, config.height])
 
+  const allSavedToDisk = Boolean(job?.outputs?.length) && job.outputs.every((item) => item.savedToDisk)
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -402,7 +533,7 @@ export default function App() {
           <div className="brand-mark">OV</div>
           <div>
             <h1>OST 视频工坊</h1>
-            <p>黑胶旋转 · 音频频谱 · 同步歌词 · 批量导出</p>
+            <p>WebGL 着色器同构 · WebCodecs 极速硬编码 · 批量导出</p>
           </div>
         </div>
         <div className="top-actions">
@@ -411,7 +542,7 @@ export default function App() {
             {job ? job.message : '准备就绪'}
           </div>
           <button className="button primary" onClick={handleExport} disabled={busy}>
-            {busy ? '提交中…' : '批量导出 MP4'}
+            {busy ? '导出中…' : '批量导出 MP4'}
           </button>
         </div>
       </header>
@@ -424,8 +555,8 @@ export default function App() {
               <p>{tracks.length} 首 · 同一个游戏共用封面与背景</p>
             </div>
             <div className="header-actions">
-              <button className="button ghost small" onClick={clearTracks} disabled={!tracks.length}>清空</button>
-              <button className="button ghost small" onClick={() => audioInputRef.current?.click()}>+ 添加</button>
+              <button className="button ghost small" onClick={clearTracks} disabled={!tracks.length || busy}>清空</button>
+              <button className="button ghost small" onClick={() => audioInputRef.current?.click()} disabled={busy}>+ 添加</button>
             </div>
           </div>
           <input
@@ -483,6 +614,7 @@ export default function App() {
                   className="track-remove"
                   title="移除此曲目"
                   aria-label={`移除 ${track.title}`}
+                  disabled={busy}
                   onClick={(event) => {
                     event.stopPropagation()
                     removeTrack(track.id)
@@ -504,15 +636,36 @@ export default function App() {
               <h2>实时预览</h2>
               <p>{selected ? `当前：${selected.title}` : '添加曲目后可预览该曲目的画面'}</p>
             </div>
-            <div className="preview-badge">{config.width} × {config.height} · {config.fps} FPS</div>
+            <div className="preview-badge">{config.width} × {config.height} · {config.fps} FPS · WebGL2</div>
           </div>
           <div className="canvas-frame">
             <canvas ref={canvasRef} width={config.width} height={config.height} />
           </div>
-          <audio ref={audioRef} src={audioUrl} controls onPlay={ensureAnalyser} className="audio-player" />
-          <p className="stage-hint">预览播放时显示真实频谱；导出时会对每首曲目逐帧计算频谱并保证音视频同步。</p>
+          <audio
+            ref={audioRef}
+            src={audioUrl}
+            controls
+            onPlay={ensureAnalyser}
+            onLoadedMetadata={(event) => setAudioDuration(event.currentTarget.duration || 0)}
+            className="audio-player"
+          />
+          <p className="stage-hint">预览与导出共用同一套 WebGL2 着色器渲染管线（所见即所得）；导出时在后台线程解码频谱并通过 WebCodecs 硬编码直出 MP4。</p>
           {(notice || error) && (
-            <div className={`message ${error ? 'error' : ''}`}>{error || notice}</div>
+            <div className={`message ${error ? 'error' : ''}`}>
+              <span>{error || notice}</span>
+              <button
+                type="button"
+                className="dock-close"
+                title="关闭提示"
+                aria-label="关闭提示"
+                onClick={() => {
+                  setNotice('')
+                  setError('')
+                }}
+              >
+                ×
+              </button>
+            </div>
           )}
         </main>
 
@@ -566,11 +719,11 @@ export default function App() {
             <div className="field-pair">
               <label className="field">
                 <span className="field-label">宽度</span>
-                <input type="number" min="320" value={config.width} onChange={(event) => updateConfig('width', Number(event.target.value))} />
+                <input type="number" min="320" step="2" value={config.width} onChange={(event) => updateConfig('width', Number(event.target.value))} />
               </label>
               <label className="field">
                 <span className="field-label">高度</span>
-                <input type="number" min="240" value={config.height} onChange={(event) => updateConfig('height', Number(event.target.value))} />
+                <input type="number" min="240" step="2" value={config.height} onChange={(event) => updateConfig('height', Number(event.target.value))} />
               </label>
             </div>
             <div className="field-pair">
@@ -654,18 +807,32 @@ export default function App() {
       {job && (
         <div className="job-dock">
           <div className="job-main">
-            <strong>渲染任务 {job.id}</strong>
+            <strong>导出任务 {job.id}</strong>
             <span>{job.message}</span>
             <div className="progress-track"><div style={{ width: `${Math.round((job.progress || 0) * 100)}%` }} /></div>
           </div>
-          {['queued', 'running'].includes(job.status) && (
+          {job.status === 'running' ? (
             <button className="button danger small" onClick={handleCancel}>终止导出</button>
+          ) : (
+            <>
+              {job.status === 'completed' && (
+                <span className="job-exported">
+                  {allSavedToDisk ? '已保存到项目 exports 文件夹' : '已由浏览器下载'}
+                </span>
+              )}
+              {job.status === 'failed' && <span className="job-error">{job.error}</span>}
+              {job.status === 'cancelled' && <span className="job-cancelled">已终止</span>}
+              <button
+                type="button"
+                className="dock-close"
+                title="关闭"
+                aria-label="关闭导出进度弹窗"
+                onClick={() => setJob(null)}
+              >
+                ×
+              </button>
+            </>
           )}
-          {job.status === 'completed' && (
-            <span className="job-exported">已保存到项目 exports 文件夹</span>
-          )}
-          {job.status === 'failed' && <span className="job-error">{job.error}</span>}
-          {job.status === 'cancelled' && <span className="job-cancelled">已终止</span>}
         </div>
       )}
     </div>

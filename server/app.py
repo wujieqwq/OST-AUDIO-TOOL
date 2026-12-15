@@ -1,22 +1,23 @@
 from __future__ import annotations
 
-import json
+import re
+import shutil
 import tempfile
 from pathlib import Path
+from urllib.parse import quote
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.datastructures import UploadFile as StarletteUploadFile
 
-from .jobs import JobManager
 from .lyrics import extract_embedded_lyrics
 
 ROOT = Path(__file__).resolve().parent.parent
-manager = JobManager(ROOT / "data" / "jobs", ROOT / "exports")
+EXPORT_ROOT = ROOT / "exports"
+EXPORT_ROOT.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="OST 视频工坊 API", version="0.1.0")
+app = FastAPI(title="OST 视频工坊 API", version="0.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
@@ -25,82 +26,65 @@ app.add_middleware(
 )
 
 
+def _unique_export_path(raw_name: str) -> Path:
+    """清理文件名并生成不覆盖历史导出的目标路径。"""
+    base_name = Path(raw_name or "export.mp4").name
+    stem = Path(base_name).stem
+    suffix = Path(base_name).suffix or ".mp4"
+    safe_stem = re.sub(r"[^\w._-]+", "_", stem, flags=re.UNICODE)[:100].strip("._") or "export"
+    safe_suffix = re.sub(r"[^A-Za-z0-9.]+", "", suffix) or ".mp4"
+
+    target = EXPORT_ROOT / f"{safe_stem}{safe_suffix}"
+    if not target.exists():
+        return target
+    index = 2
+    while True:
+        candidate = EXPORT_ROOT / f"{safe_stem}_{index}{safe_suffix}"
+        if not candidate.exists():
+            return candidate
+        index += 1
+
+
 @app.get("/api/health")
 def health() -> dict:
     return {"status": "ok"}
 
 
-@app.post("/api/jobs")
-async def create_job(request: Request) -> dict:
-    form = await request.form()
-    manifest_raw = form.get("manifest")
-    # 兼容以文件形式（带 filename 的 Blob）提交的 manifest
-    if isinstance(manifest_raw, StarletteUploadFile):
-        manifest_raw = (await manifest_raw.read()).decode("utf-8")
-    if not isinstance(manifest_raw, str) or not manifest_raw.strip():
-        raise HTTPException(status_code=400, detail="缺少 manifest。")
-
+@app.post("/api/exports")
+async def save_export(
+    file: UploadFile = File(...),
+    filename: str | None = Form(None),
+) -> dict:
+    """接收前端 WebCodecs 编码完成的 MP4 并落盘到项目 exports/ 目录。"""
+    EXPORT_ROOT.mkdir(parents=True, exist_ok=True)
+    target = _unique_export_path(filename or file.filename or "export.mp4")
+    temp_path: Path | None = None
     try:
-        manifest = json.loads(manifest_raw)
-    except json.JSONDecodeError as exc:
-        raise HTTPException(status_code=400, detail=f"manifest 不是合法 JSON：{exc}")
+        with tempfile.NamedTemporaryFile(dir=EXPORT_ROOT, suffix=".part", delete=False) as temp:
+            temp_path = Path(temp.name)
+            while chunk := await file.read(1024 * 1024):
+                temp.write(chunk)
+        shutil.move(str(temp_path), str(target))
+        temp_path = None
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"保存导出文件失败：{exc}")
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
-    files: dict[str, tuple[str, bytes]] = {}
-    for key, value in form.multi_items():
-        if key == "manifest" or not isinstance(value, StarletteUploadFile):
-            continue
-        files[key] = (value.filename or key, await value.read())
-
-    try:
-        job_id = manager.create_job(manifest, files)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    return {"jobId": job_id}
-
-
-@app.post("/api/jobs/{job_id}/cancel")
-def cancel_job(job_id: str) -> dict:
-    result = manager.cancel(job_id)
-    if result == "not_found":
-        raise HTTPException(status_code=404, detail="任务不存在。")
-    if result == "already_done":
-        raise HTTPException(status_code=409, detail="任务已结束，无法终止。")
-    return {"jobId": job_id, "status": "cancelling"}
-
-
-@app.get("/api/jobs/{job_id}")
-def get_job(job_id: str) -> dict:
-    job = manager.get(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="任务不存在。")
-    return job.public()
-
-
-def _resolve_export(filename: str, job_id: str | None = None) -> Path:
-    """优先从导出目录找文件；找不到时兼容旧任务目录。"""
-    filename = Path(filename).name  # 防路径穿越
-    export_path = manager.export_root / filename
-    if export_path.exists():
-        return export_path
-    if job_id:
-        legacy = manager.root / job_id / "outputs" / filename
-        if legacy.exists():
-            return legacy
-    raise HTTPException(status_code=404, detail="文件不存在。")
+    return {
+        "name": target.name,
+        "url": f"/api/exports/{quote(target.name)}",
+        "size": target.stat().st_size,
+    }
 
 
 @app.get("/api/exports/{filename}")
 def download_export(filename: str) -> FileResponse:
-    path = _resolve_export(filename)
-    return FileResponse(path, filename=path.name, media_type="video/mp4")
-
-
-@app.get("/api/jobs/{job_id}/files/{filename}")
-def download_file(job_id: str, filename: str) -> FileResponse:
-    job = manager.get(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="任务不存在。")
-    path = _resolve_export(filename, job_id)
+    safe_name = Path(filename).name
+    path = EXPORT_ROOT / safe_name
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="文件不存在。")
     return FileResponse(path, filename=path.name, media_type="video/mp4")
 
 
